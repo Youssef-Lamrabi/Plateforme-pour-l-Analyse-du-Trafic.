@@ -1,0 +1,147 @@
+services:
+
+  # ==================== MINIO (Data Lake) ====================
+  minio:
+    image: minio/minio:latest
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    environment:
+      MINIO_ROOT_USER: admin
+      MINIO_ROOT_PASSWORD: password123
+    command: server /data --console-address ":9001"
+    volumes:
+      - minio-data:/data
+    networks:
+      - vianova-net
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      interval: 10s
+
+  minio-setup:
+    image: minio/mc:latest
+    depends_on:
+      minio:
+        condition: service_healthy
+    networks:
+      - vianova-net
+    entrypoint: >
+      /bin/sh -c "
+      mc alias set myminio http://minio:9000 admin password123;
+      mc mb myminio/raw-data --ignore-existing;
+      mc mb myminio/models --ignore-existing;
+      echo '✅ Buckets MinIO créés: raw-data, models';
+      "
+
+  # ==================== KAFKA ====================
+  kafka:
+    image: confluentinc/cp-kafka:7.5.0
+    ports:
+      - "9092:9092"
+      - "9093:9093"
+    environment:
+      CLUSTER_ID: 'U2qDE51CR3GlvMwq5PHtTA'
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: 'broker,controller'
+      KAFKA_CONTROLLER_QUORUM_VOTERS: '1@kafka:9094'
+      KAFKA_LISTENERS: 'PLAINTEXT://:9092,EXTERNAL://:9093,CONTROLLER://:9094'
+      KAFKA_ADVERTISED_LISTENERS: 'PLAINTEXT://kafka:9092,EXTERNAL://localhost:9093'
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: 'CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,EXTERNAL:PLAINTEXT'
+      KAFKA_INTER_BROKER_LISTENER_NAME: 'PLAINTEXT'
+      KAFKA_CONTROLLER_LISTENER_NAMES: 'CONTROLLER'
+      KAFKA_NUM_PARTITIONS: 6
+      KAFKA_COMPRESSION_TYPE: 'lz4'
+      KAFKA_LOG_RETENTION_MS: 604800000
+      KAFKA_LOG_SEGMENT_BYTES: 1073741824
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_HEAP_OPTS: "-Xmx2G -Xms2G"
+      KAFKA_LOG_FLUSH_INTERVAL_MESSAGES: 10000
+      KAFKA_LOG_FLUSH_INTERVAL_MS: 1000
+    networks:
+      - vianova-net
+    healthcheck:
+      test: ["CMD-SHELL", "kafka-broker-api-versions --bootstrap-server localhost:9092"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  kafka-setup:
+    image: confluentinc/cp-kafka:7.5.0
+    depends_on:
+      kafka:
+        condition: service_healthy
+    networks:
+      - vianova-net
+    # CORRECTION : Commande sur une seule ligne pour éviter les erreurs de parsing
+    command: >
+      bash -c "echo 'Waiting for Kafka...' && /bin/kafka-topics --create --if-not-exists --topic traccar_positions --bootstrap-server kafka:9092 --partitions 6 --replication-factor 1 --config compression.type=lz4 --config retention.ms=604800000 && echo '✅ Topic Kafka créé: traccar_positions'"
+
+  rest-proxy:
+    image: confluentinc/cp-kafka-rest:7.5.0
+    ports:
+      - "8083:8083"
+    depends_on:
+      kafka:
+        condition: service_healthy
+    networks:
+      - vianova-net
+    environment:
+      KAFKA_REST_HOST_NAME: rest-proxy
+      KAFKA_REST_BOOTSTRAP_SERVERS: "kafka:9092"
+      KAFKA_REST_LISTENERS: "http://0.0.0.0:8083"
+
+  kafka-ui:
+    image: provectuslabs/kafka-ui:latest
+    ports:
+      - "8080:8080"
+    depends_on:
+      kafka:
+        condition: service_healthy
+    networks:
+      - vianova-net
+    environment:
+      KAFKA_CLUSTERS_0_NAME: vianova-cluster
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:9092
+
+  # ==================== GPS SIMULATOR ====================
+  gps-simulator:
+    build:
+      context: ./gps-simulator
+    command: python simulator.py
+    ports:
+      - "5056:5056"
+    depends_on:
+      rest-proxy:
+        condition: service_started
+    networks:
+      - vianova-net
+    environment:
+      REST_PROXY_URL: http://rest-proxy:8083/topics/traccar_positions
+      VEHICLE_COUNT: 100
+  # ==================== SPARK STREAMING ====================
+  spark-app:
+    build:
+      context: ./spark-app
+    depends_on:
+      kafka-setup:
+        condition: service_completed_successfully
+      minio-setup:
+        condition: service_completed_successfully
+    networks:
+      - vianova-net
+    environment:
+      # Les configs sont dans config.py, mais on peut les surcharger ici si besoin
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      KAFKA_TOPIC: traccar_positions
+      MINIO_ENDPOINT: http://minio:9000
+      MINIO_ACCESS_KEY: admin
+      MINIO_SECRET_KEY: password123
+
+volumes:
+  minio-data:
+
+networks:
+  vianova-net:
+    driver: bridge
